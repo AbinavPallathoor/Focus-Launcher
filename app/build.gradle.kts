@@ -70,4 +70,7 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
+    // Installs Compose's bundled baseline profile so ART compiles the hot UI paths ahead of time
+    // (without it a sideloaded build runs interpreted/JIT and animations stutter on older phones).
+    implementation("androidx.profileinstaller:profileinstaller:1.3.1")
 }

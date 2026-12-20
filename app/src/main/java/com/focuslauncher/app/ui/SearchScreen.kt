@@ -2,12 +2,15 @@ package com.focuslauncher.app.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -18,13 +21,15 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.KeyboardActions
@@ -33,12 +38,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
@@ -46,26 +50,28 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import com.focuslauncher.app.AppInfo
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
-import androidx.compose.animation.core.Animatable
 
 private const val SWIPE_DOWN_CLOSE_THRESHOLD_PX = 60f
 
@@ -83,12 +89,12 @@ private fun filterApps(apps: List<AppInfo>, query: String): List<AppInfo> {
 }
 
 /**
- * Full-screen search overlay. In normal mode, tapping a result (or narrowing to a single
- * match, or pressing the keyboard's search action) launches it via [onLaunch]. In pick mode
- * ([onPick] non-null, used when assigning a home-screen favorite slot), tapping a result calls
- * [onPick] instead and nothing auto-launches.
+ * Full-screen search. In normal mode, tapping a result (or narrowing to a single match, or
+ * pressing the keyboard's search action) launches it via [onLaunch]. In pick mode ([onPick]
+ * non-null, used when assigning a dot app or gesture), tapping a result calls [onPick]
+ * instead and nothing auto-launches.
  */
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun SearchScreen(
     apps: List<AppInfo>,
@@ -98,7 +104,6 @@ fun SearchScreen(
     onUninstallApp: (AppInfo) -> Unit = {},
     onRenameApp: (AppInfo, String) -> Unit = { _, _ -> },
     onHideApp: (AppInfo) -> Unit = {},
-    onCloseApp: (AppInfo) -> Unit = {},
 ) {
     var query by remember { mutableStateOf("") }
     val filtered = remember(query, apps) { filterApps(apps, query) }
@@ -106,9 +111,24 @@ fun SearchScreen(
     val keyboardController = LocalSoftwareKeyboardController.current
     var contextMenuAppKey by remember { mutableStateOf<String?>(null) }
     var renamingApp by remember { mutableStateOf<AppInfo?>(null) }
-    var renameText by remember { mutableStateOf("") }
+    // Rows that are animating out before being hidden.
+    var hidingKeys by remember { mutableStateOf(emptySet<String>()) }
+
+    val focusManager = LocalFocusManager.current
+
+    /** Drop the keyboard straight away, before the screen starts animating out. */
+    fun dismissKeyboard() {
+        keyboardController?.hide()
+        focusManager.clearFocus(force = true)
+    }
+
+    fun close() {
+        dismissKeyboard()
+        onClose()
+    }
 
     fun select(app: AppInfo) {
+        dismissKeyboard()
         if (onPick != null) onPick(app) else onLaunch(app)
         onClose()
     }
@@ -118,32 +138,59 @@ fun SearchScreen(
         keyboardController?.show()
     }
 
-    // Auto-launch the instant typing narrows to exactly one match. Only applies in
-    // normal launch mode — no debounce, so the app opens the moment it's unambiguous.
-    LaunchedEffect(query, filtered) {
+    // Auto-launch the instant *typing* narrows to exactly one match. Keyed on the query only,
+    // so hiding or renaming an app (which also changes the list) can never launch something.
+    val currentFiltered by rememberUpdatedState(filtered)
+    LaunchedEffect(query) {
         contextMenuAppKey = null
-        if (onPick == null && query.isNotBlank() && filtered.size == 1) {
-            select(filtered[0])
+        val matches = currentFiltered
+        if (onPick == null && query.isNotBlank() && matches.size == 1) {
+            select(matches[0])
         }
     }
 
-    BackHandler(onBack = onClose)
+    BackHandler {
+        if (contextMenuAppKey != null) contextMenuAppKey = null else close()
+    }
 
-    // Swipe down to close — implemented via nested scroll rather than a raw drag detector so
-    // it cooperates with the results list's own scrolling instead of racing it: this only ever
-    // sees a nonzero delta once the list is already scrolled to the top and the drag continues
-    // past that (the list can't consume any more upward content), i.e. a genuine pull-down.
+    // One Back closes search: if the keyboard goes away by itself (Back, or the keyboard's
+    // own hide key) rather than by scrolling, take search away with it.
+    val imeVisibleNow = WindowInsets.isImeVisible
+    val imeVisibleState = rememberUpdatedState(imeVisibleNow) // read live from the scroll callback
+    var keyboardHiddenByScroll by remember { mutableStateOf(false) }
+    var imeWasVisible by remember { mutableStateOf(false) }
+    LaunchedEffect(imeVisibleNow) {
+        if (imeVisibleNow) {
+            imeWasVisible = true
+            keyboardHiddenByScroll = false
+        } else if (imeWasVisible && !keyboardHiddenByScroll && renamingApp == null) {
+            imeWasVisible = false
+            onClose()
+        }
+    }
+
+    // Swipe down to close — via nested scroll so it cooperates with the list's own scrolling:
+    // it only sees a delta once the list is already at the top and the drag keeps going.
     var overscrollY by remember { mutableStateOf(0f) }
     var swipeClosed by remember { mutableStateOf(false) }
     val nestedScrollConnection = remember {
         object : NestedScrollConnection {
+            // Scrolling the list drops the keyboard (without closing search), like the system.
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.Drag && available.y < 0f && imeVisibleState.value) {
+                    keyboardHiddenByScroll = true
+                    dismissKeyboard()
+                }
+                return Offset.Zero
+            }
+
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
                 if (swipeClosed) return Offset.Zero
                 if (source == NestedScrollSource.Drag && available.y > 0f) {
                     overscrollY += available.y
                     if (overscrollY > SWIPE_DOWN_CLOSE_THRESHOLD_PX) {
                         swipeClosed = true
-                        onClose()
+                        close()
                     }
                     return available
                 }
@@ -156,202 +203,246 @@ fun SearchScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(PureBlack)
+            .background(LocalLook.current.overlay)
             .nestedScroll(nestedScrollConnection)
-            .padding(horizontal = 24.dp, vertical = 48.dp)
+            .windowInsetsPadding(WindowInsets.statusBars)
+            .padding(horizontal = 20.dp)
+            .padding(top = 28.dp)
     ) {
+        val pill = MaterialTheme.shapes.extraLarge
         TextField(
             value = query,
             onValueChange = { query = it },
             modifier = Modifier
                 .fillMaxWidth()
+                .styledOutline(LocalLook.current, pill)
                 .focusRequester(focusRequester),
+            shape = pill,
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = SubtextGrey) },
             placeholder = { Text(if (onPick != null) "Pick an app" else "Search apps", style = MaterialTheme.typography.bodyLarge, color = SubtextGrey) },
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = PureWhite),
             singleLine = true,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(
-                onSearch = {
-                    filtered.firstOrNull()?.let { select(it) }
-                }
-            ),
+            keyboardActions = KeyboardActions(onSearch = { filtered.firstOrNull()?.let { select(it) } }),
             colors = TextFieldDefaults.colors(
-                focusedContainerColor = PureBlack,
-                unfocusedContainerColor = PureBlack,
-                focusedIndicatorColor = SubtextGrey,
-                unfocusedIndicatorColor = SubtextGrey.copy(alpha = 0.4f),
+                focusedContainerColor = Color.Transparent,
+                unfocusedContainerColor = Color.Transparent,
+                focusedIndicatorColor = Color.Transparent,
+                unfocusedIndicatorColor = Color.Transparent,
                 focusedTextColor = PureWhite,
                 unfocusedTextColor = PureWhite,
                 cursorColor = PureWhite,
             )
         )
 
-        LazyColumn(modifier = Modifier.padding(top = 24.dp)) {
+        // The list fades and rises in once as a whole: cheap, and smooth while the keyboard
+        // is also animating in. Bottom padding lets the last rows scroll above the keyboard
+        // without resizing the list on every keyboard frame.
+        val listIn = remember { Animatable(0f) }
+        LaunchedEffect(Unit) { listIn.animateTo(1f, Motion.soft()) }
+        LazyColumn(
+            modifier = Modifier
+                .padding(top = 16.dp)
+                .graphicsLayer {
+                    alpha = listIn.value
+                    translationY = (1f - listIn.value) * 48.dp.toPx()
+                },
+            contentPadding = PaddingValues(bottom = 320.dp),
+        ) {
             itemsIndexed(filtered, key = { _, app -> app.key }) { index, app ->
-                val isTopMatch = index == 0
-                AppRow(
-                    app = app,
-                    isTopMatch = isTopMatch,
-                    isMenuOpen = contextMenuAppKey == app.key,
-                    modifier = Modifier.animateItemPlacement(tween(220)),
-                    onSelect = { select(app) },
-                    onLongPress = { contextMenuAppKey = app.key },
-                    onDismissMenu = { contextMenuAppKey = null },
-                    onUninstall = {
-                        contextMenuAppKey = null
-                        onUninstallApp(app)
-                    },
-                    onRename = {
-                        contextMenuAppKey = null
-                        renameText = app.label
-                        renamingApp = app
-                    },
-                    onHide = {
-                        contextMenuAppKey = null
+                val hiding = app.key in hidingKeys
+                val visible = remember { MutableTransitionState(true) }
+                visible.targetState = !hiding
+                LaunchedEffect(visible.isIdle, visible.currentState) {
+                    if (hiding && visible.isIdle && !visible.currentState) {
                         onHideApp(app)
-                    },
-                    onCloseApp = {
-                        contextMenuAppKey = null
-                        onCloseApp(app)
-                    },
-                )
+                        hidingKeys = hidingKeys - app.key
+                    }
+                }
+                AnimatedVisibility(
+                    visibleState = visible,
+                    exit = fadeOut(Motion.quick()) + shrinkVertically(Motion.soft()),
+                    modifier = Modifier.animateItemPlacement(Motion.softOffset),
+                ) {
+                    AppRow(
+                            app = app,
+                            isTopMatch = index == 0 && query.isNotBlank(),
+                            isMenuOpen = contextMenuAppKey == app.key,
+                            onSelect = { select(app) },
+                            onLongPress = { contextMenuAppKey = app.key },
+                            onDismissMenu = { contextMenuAppKey = null },
+                            onUninstall = {
+                                contextMenuAppKey = null
+                                onUninstallApp(app)
+                            },
+                            onRename = {
+                                contextMenuAppKey = null
+                                renamingApp = app
+                            },
+                            onHide = {
+                                contextMenuAppKey = null
+                                hidingKeys = hidingKeys + app.key
+                            },
+                        )
+                }
             }
         }
     }
 
     renamingApp?.let { app ->
-        AlertDialog(
-            onDismissRequest = { renamingApp = null },
-            containerColor = PureBlack,
-            tonalElevation = 0.dp,
-            title = { Text("Rename", color = PureWhite) },
-            text = {
-                TextField(
-                    value = renameText,
-                    onValueChange = { renameText = it },
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = Color.Unspecified),
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = PureBlack,
-                        unfocusedContainerColor = PureBlack,
-                        focusedTextColor = PureWhite,
-                        unfocusedTextColor = PureWhite,
-                        cursorColor = PureWhite,
-                        focusedIndicatorColor = SubtextGrey,
-                        unfocusedIndicatorColor = SubtextGrey.copy(alpha = 0.4f),
-                    )
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    onRenameApp(app, renameText)
-                    renamingApp = null
-                }) {
-                    Text("Save", color = PureWhite)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { renamingApp = null }) {
-                    Text("Cancel", color = SubtextGrey)
-                }
+        RenameDialog(
+            initial = app.label,
+            onDismiss = { renamingApp = null },
+            onSave = { newLabel ->
+                onRenameApp(app, newLabel)
+                renamingApp = null
             },
         )
     }
 }
 
-private const val HOLD_BORDER_RISE_MS = 500
-private const val HOLD_BORDER_FADE_MS = 180
-private val ICON_PANEL_START_MARGIN = 22.dp // opaque buffer so text never cuts off right at the line
-private val ICON_PANEL_END_PADDING = 12.dp
-private val ICON_GAP = 18.dp
-private val DIVIDER_GAP = 14.dp
+/** A black dialog with a hairline outline and rounded corners — no tonal surface. */
+@Composable
+private fun RenameDialog(initial: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+    var text by remember { mutableStateOf(initial) }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    Dialog(onDismissRequest = onDismiss) {
+        val shape = MaterialTheme.shapes.extraLarge
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(LocalLook.current.solid)
+                .styledOutline(LocalLook.current, shape)
+                .padding(24.dp)
+        ) {
+            Text("Rename", style = MaterialTheme.typography.headlineMedium)
+            TextField(
+                value = text,
+                onValueChange = { text = it },
+                singleLine = true,
+                shape = MaterialTheme.shapes.medium,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(color = PureWhite),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { onSave(text) }),
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = Color.Transparent,
+                    unfocusedContainerColor = Color.Transparent,
+                    focusedTextColor = PureWhite,
+                    unfocusedTextColor = PureWhite,
+                    cursorColor = PureWhite,
+                    focusedIndicatorColor = Color.Transparent,
+                    unfocusedIndicatorColor = Color.Transparent,
+                ),
+                modifier = Modifier
+                    .padding(top = 16.dp)
+                    .fillMaxWidth()
+                    .styledOutline(LocalLook.current, MaterialTheme.shapes.medium)
+                    .focusRequester(focus),
+            )
+            Text(
+                "Leave empty to restore the original name",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(top = 8.dp, start = 4.dp),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+            ) {
+                PillButton("Cancel", filled = false, onClick = onDismiss)
+                PillButton("Save", filled = true, onClick = { onSave(text) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun PillButton(label: String, filled: Boolean, onClick: () -> Unit) {
+    val shape = MaterialTheme.shapes.extraLarge
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .background(if (filled) PureWhite else Color.Transparent)
+            .border(BorderStroke(1.dp, if (filled) PureWhite else LineGrey), shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 22.dp, vertical = 10.dp),
+    ) {
+        Text(label, style = MaterialTheme.typography.titleMedium, color = if (filled) PureBlack else PureWhite)
+    }
+}
 
 /**
- * One search result row. Selected (top-match) rows are white-on-black inverted; all rows
- * get an animated white/black border (matching contrast) that fills in while held down and
- * fades on release. Long-pressing reveals an icon action panel inline on the right — text
- * behind it is left unclipped and simply covered by the panel's own opaque background, with
- * a margin before the dividing line so nothing is cut off right at the line.
+ * One search result: a rounded row that softly shrinks while pressed. The top match (while
+ * typing) is a white pill. Long-press slides in a panel of round action buttons.
  */
 @Composable
 private fun AppRow(
     app: AppInfo,
     isTopMatch: Boolean,
     isMenuOpen: Boolean,
-    modifier: Modifier = Modifier,
     onSelect: () -> Unit,
     onLongPress: () -> Unit,
     onDismissMenu: () -> Unit,
     onUninstall: () -> Unit,
     onRename: () -> Unit,
     onHide: () -> Unit,
-    onCloseApp: () -> Unit,
 ) {
-    val backgroundColor = if (isTopMatch) PureWhite else PureBlack
-    val contentColor = if (isTopMatch) PureBlack else PureWhite
-    val holdProgress = remember { Animatable(0f) }
+    var pressed by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (pressed) 0.97f else 1f, Motion.bouncy(), label = "rowScale")
+    val fill by animateColorAsState(if (isTopMatch) PureWhite else Color.Transparent, Motion.soft(), label = "rowFill")
+    val ink by animateColorAsState(if (isTopMatch) PureBlack else PureWhite, Motion.soft(), label = "rowInk")
+    val outline by animateColorAsState(
+        if (isMenuOpen || pressed) LineGrey else Color.Transparent, Motion.soft(), label = "rowOutline"
+    )
+    val shape = MaterialTheme.shapes.medium
 
-    Box(
-        modifier = modifier
+    Row(
+        modifier = Modifier
             .fillMaxWidth()
-            .background(backgroundColor)
-            .border(BorderStroke(1.5.dp, contentColor.copy(alpha = holdProgress.value)))
-            .pointerInput(app.key) {
+            .padding(vertical = 2.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(shape)
+            .background(fill)
+            .border(BorderStroke(1.dp, outline), shape)
+            .pointerInput(app.key, isMenuOpen) {
                 detectTapGestures(
                     onPress = {
-                        coroutineScope {
-                            val riseJob = launch {
-                                holdProgress.snapTo(0f)
-                                holdProgress.animateTo(1f, tween(HOLD_BORDER_RISE_MS, easing = LinearEasing))
-                            }
-                            tryAwaitRelease()
-                            riseJob.cancel()
-                            launch { holdProgress.animateTo(0f, tween(HOLD_BORDER_FADE_MS)) }
-                        }
+                        pressed = true
+                        tryAwaitRelease()
+                        pressed = false
                     },
                     onTap = { if (isMenuOpen) onDismissMenu() else onSelect() },
                     onLongPress = { onLongPress() },
                 )
             }
+            .padding(start = 18.dp, end = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = app.label,
             style = MaterialTheme.typography.bodyLarge,
-            color = contentColor,
+            color = ink,
             maxLines = 1,
-            overflow = TextOverflow.Clip,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 10.dp)
+                .weight(1f)
+                .padding(vertical = 14.dp)
         )
 
         AnimatedVisibility(
             visible = isMenuOpen,
-            enter = fadeIn(tween(200)) + slideInHorizontally(tween(220)) { fullWidth -> fullWidth },
-            exit = fadeOut(tween(150)) + slideOutHorizontally(tween(180)) { fullWidth -> fullWidth },
-            modifier = Modifier.align(Alignment.CenterEnd),
+            enter = fadeIn(Motion.soft()) + expandHorizontally(Motion.soft(), expandFrom = Alignment.End),
+            exit = fadeOut(Motion.quick()) + shrinkHorizontally(Motion.soft(), shrinkTowards = Alignment.End),
         ) {
-            Row(
-                modifier = Modifier
-                    .background(backgroundColor)
-                    .padding(vertical = 10.dp)
-                    .padding(end = ICON_PANEL_END_PADDING),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Spacer(modifier = Modifier.width(ICON_PANEL_START_MARGIN))
-                Box(
-                    modifier = Modifier
-                        .width(1.dp)
-                        .height(22.dp)
-                        .background(contentColor.copy(alpha = 0.4f))
-                )
-                Spacer(modifier = Modifier.width(DIVIDER_GAP))
-                Row(horizontalArrangement = Arrangement.spacedBy(ICON_GAP), verticalAlignment = Alignment.CenterVertically) {
-                    ActionIcon(Icons.Filled.Delete, "Uninstall", contentColor, onUninstall)
-                    ActionIcon(Icons.Filled.Edit, "Rename", contentColor, onRename)
-                    ActionIcon(Icons.Filled.VisibilityOff, "Hide", contentColor, onHide)
-                    ActionIcon(Icons.Filled.Close, "Close", contentColor, onCloseApp)
-                }
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                ActionIcon(Icons.Filled.Delete, "Uninstall", ink, onUninstall)
+                ActionIcon(Icons.Filled.Edit, "Rename", ink, onRename)
+                ActionIcon(Icons.Filled.VisibilityOff, "Hide", ink, onHide)
+                ActionIcon(Icons.Filled.Close, "Close", ink, onDismissMenu)
             }
         }
     }
@@ -359,12 +450,13 @@ private fun AppRow(
 
 @Composable
 private fun ActionIcon(icon: ImageVector, contentDescription: String, tint: Color, onClick: () -> Unit) {
-    Icon(
-        imageVector = icon,
-        contentDescription = contentDescription,
-        tint = tint,
+    Box(
         modifier = Modifier
-            .size(24.dp)
-            .clickable(onClick = onClick)
-    )
+            .size(44.dp)
+            .clip(androidx.compose.foundation.shape.CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(imageVector = icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(22.dp))
+    }
 }

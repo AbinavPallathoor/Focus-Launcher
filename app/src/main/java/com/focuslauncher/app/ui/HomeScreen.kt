@@ -5,6 +5,20 @@ import android.graphics.Rect
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.key
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -18,7 +32,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -33,7 +46,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -53,16 +65,11 @@ private const val SWIPE_UP_OPEN_THRESHOLD_PX = -60f
 private const val SWIPE_DOWN_OPEN_THRESHOLD_PX = 60f
 private const val SWIPE_HORIZONTAL_THRESHOLD_PX = 90f
 private const val SCREEN_TIME_POLL_MS = 60_000L
-// The upper dial sweeps a 180° arc, so a downward-pointing node sits a full radius
-// *below* its own anchor — this needs to clear the bottom dial's anchor/reveal area
-// below it, or the two visually collide and the upper dial reads as "cut off".
-private val UPPER_DIAL_BOTTOM_PADDING = 230.dp
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
-    bottomDialApps: List<AppInfo>,
-    upperDialApps: List<AppInfo>,
+    dotApps: List<AppInfo>,
     onLaunch: (AppInfo) -> Unit,
     onOpenSearch: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -73,7 +80,7 @@ fun HomeScreen(
 ) {
     val context = LocalContext.current
     val time = rememberCurrentTime()
-    val dateText = remember { SimpleDateFormat("dd/MM/yy", Locale.getDefault()).format(Date()) }
+    val dateText = remember(time) { SimpleDateFormat("EEE, d MMM", Locale.getDefault()).format(Date()) }
     var accumulatedDx by remember { mutableStateOf(0f) }
     var accumulatedDy by remember { mutableStateOf(0f) }
     var gestureResolved by remember { mutableStateOf(false) }
@@ -85,7 +92,7 @@ fun HomeScreen(
     var screenTimeMillis by remember { mutableStateOf<Long?>(null) }
 
     var hasCalendarPermission by remember { mutableStateOf(CalendarRepository.hasPermission(context)) }
-    var nextEvent by remember { mutableStateOf<CalendarRepository.UpcomingEvent?>(null) }
+    var upcomingEvents by remember { mutableStateOf(emptyList<CalendarRepository.UpcomingEvent>()) }
     val calendarPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted -> hasCalendarPermission = granted }
@@ -96,12 +103,12 @@ fun HomeScreen(
                 val usageAccess = DeviceUsage.hasUsageAccess(context)
                 val millis = if (usageAccess) DeviceUsage.todayScreenTimeMillis(context) else null
                 val calendarPermission = CalendarRepository.hasPermission(context)
-                val event = if (calendarPermission) CalendarRepository.getNextEvent(context) else null
+                val events = if (calendarPermission) CalendarRepository.getUpcomingEvents(context, limit = 3) else emptyList()
                 withContext(Dispatchers.Main) {
                     hasUsageAccess = usageAccess
                     screenTimeMillis = millis
                     hasCalendarPermission = calendarPermission
-                    nextEvent = event
+                    upcomingEvents = events
                 }
             }
             delay(SCREEN_TIME_POLL_MS)
@@ -111,7 +118,7 @@ fun HomeScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(PureBlack)
+            .background(LocalLook.current.screen)
             .onGloballyPositioned { coordinates ->
                 // Claim the bottom strip from the system's edge gesture nav so a swipe
                 // starting near the bottom still reaches our own drag detector below.
@@ -164,19 +171,17 @@ fun HomeScreen(
                 )
             }
     ) {
+        val entered = remember { MutableTransitionState(false).apply { targetState = true } }
         Column(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // Everything below the clock is pinned to the clock's own measured width, so a
-            // long calendar title truncates with an ellipsis instead of stretching the whole
-            // block wider than the clock itself.
-            var clockWidthPx by remember { mutableStateOf(0) }
-            val clockWidth = with(LocalDensity.current) { clockWidthPx.toDp() }
-
+            // Clock + date: long-press opens settings.
             Column(
                 modifier = Modifier
-                    .padding(top = 72.dp)
+                    .padding(top = 84.dp)
                     .combinedClickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -185,93 +190,136 @@ fun HomeScreen(
                     ),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                DotMatrixClock(
-                    time = time,
-                    modifier = Modifier.onGloballyPositioned { coordinates ->
-                        clockWidthPx = coordinates.size.width
-                    }
-                )
-                Row(
-                    modifier = Modifier
-                        .width(clockWidth)
-                        .padding(top = 18.dp),
-                ) {
-                    Text(
-                        text = dateText,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Box(modifier = Modifier.weight(1f))
-                    Text(
-                        text = when {
+                StaggeredEnter(entered, index = 0) { StyledClock(time = time) }
+                StaggeredEnter(entered, index = 1) {
+                    Row(
+                        modifier = Modifier.padding(top = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(text = dateText, style = MaterialTheme.typography.bodyLarge, color = SubtextGrey)
+                        val usageText = when {
                             !hasUsageAccess -> "Enable screen time"
-                            else -> screenTimeMillis?.let { DeviceUsage.formatDuration(it) } ?: ""
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.clickable(enabled = !hasUsageAccess) {
-                            DeviceUsage.openUsageAccessSettings(context)
+                            else -> screenTimeMillis?.let { DeviceUsage.formatDuration(it) }
                         }
-                    )
+                        if (usageText != null) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(horizontal = 10.dp)
+                                    .size(4.dp)
+                                    .background(LineGrey, CircleShape)
+                            )
+                            Text(
+                                text = usageText,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = SubtextGrey,
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable(enabled = !hasUsageAccess) {
+                                        DeviceUsage.openUsageAccessSettings(context)
+                                    }
+                            )
+                        }
+                    }
                 }
+            }
 
-                val event = nextEvent
-                Column(
+            StaggeredEnter(entered, index = 2) {
+                EventsCard(
+                    hasPermission = hasCalendarPermission,
+                    events = upcomingEvents,
+                    onRequestPermission = {
+                        calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
+                    },
                     modifier = Modifier
-                        .width(clockWidth)
-                        .padding(top = 10.dp)
-                        .border(BorderStroke(1.dp, SubtextGrey.copy(alpha = 0.4f)))
-                        .padding(12.dp)
-                        .clickable(enabled = !hasCalendarPermission) {
-                            calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
-                        }
-                ) {
-                    when {
-                        !hasCalendarPermission -> Text(
-                            text = "Enable calendar",
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        event != null -> {
-                            Text(
-                                text = event.title,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = PureWhite,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                        .padding(top = 40.dp)
+                        .widthIn(max = 420.dp)
+                        .fillMaxWidth(),
+                )
+            }
+        }
+
+        DotLauncher(
+            apps = dotApps,
+            onLaunch = onLaunch,
+            verticalOffset = dialVerticalOffset,
+        )
+    }
+}
+
+/** Fades and floats a home element up into place, each [index] a beat after the previous. */
+@Composable
+private fun StaggeredEnter(
+    state: MutableTransitionState<Boolean>,
+    index: Int,
+    content: @Composable () -> Unit,
+) {
+    val delayMs = index * 60
+    AnimatedVisibility(
+        visibleState = state,
+        enter = fadeIn(tween(420, delayMillis = delayMs)) +
+            slideInVertically(tween(520, delayMillis = delayMs, easing = FastOutSlowInEasing)) { it / 3 },
+    ) { content() }
+}
+
+/** Up to three upcoming events in a rounded hairline outline on black. */
+@Composable
+private fun EventsCard(
+    hasPermission: Boolean,
+    events: List<CalendarRepository.UpcomingEvent>,
+    onRequestPermission: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = MaterialTheme.shapes.large
+    Column(
+        modifier = modifier
+            .clip(shape)
+            .styledOutline(LocalLook.current, shape)
+            .clickable(enabled = !hasPermission, onClick = onRequestPermission)
+            .animateContentSize(Motion.soft())
+            .padding(horizontal = 22.dp, vertical = 18.dp),
+    ) {
+        when {
+            !hasPermission -> Text("Enable calendar", style = MaterialTheme.typography.bodyMedium)
+            events.isEmpty() -> Text("No upcoming events", style = MaterialTheme.typography.bodyMedium)
+            else -> events.forEachIndexed { index, event ->
+                // Keyed per event so a newly arriving event animates in on its own.
+                key(event.title, event.startMillis) {
+                    val shown = remember { MutableTransitionState(false).apply { targetState = true } }
+                    AnimatedVisibility(
+                        visibleState = shown,
+                        enter = fadeIn(tween(360, delayMillis = 80 * index)) +
+                            expandVertically(Motion.soft()),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(top = if (index == 0) 0.dp else 14.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 7.dp, end = 14.dp)
+                                    .size(6.dp)
+                                    .background(if (index == 0) PureWhite else SubtextGrey, CircleShape)
                             )
-                            Text(
-                                text = "> ${CalendarRepository.formatTimeRange(event)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Column {
+                                Text(
+                                    text = event.title,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = PureWhite,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = CalendarRepository.formatEventWhen(event),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
-                        else -> Text(
-                            text = "No upcoming events",
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
                     }
                 }
             }
         }
-
-        RadialAppMenu(
-            apps = upperDialApps,
-            onLaunch = onLaunch,
-            modifier = Modifier.align(Alignment.BottomEnd),
-            bottomPadding = UPPER_DIAL_BOTTOM_PADDING + dialVerticalOffset,
-            startAngleDeg = -90f,
-            sweepDeg = 180f,
-        )
-        RadialAppMenu(
-            apps = bottomDialApps,
-            onLaunch = onLaunch,
-            modifier = Modifier.align(Alignment.BottomEnd),
-            bottomPadding = dialVerticalOffset,
-        )
     }
 }

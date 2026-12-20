@@ -1,6 +1,9 @@
 package com.focuslauncher.app
 
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -8,7 +11,13 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.ExperimentalAnimationApi
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -42,8 +51,16 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         hideStatusBar()
         setContent {
-            FocusLauncherTheme {
-                LauncherRoot()
+            var appearance by remember { mutableStateOf(AppearanceStore.get(this)) }
+            LaunchedEffect(appearance.background) { applyWindowBackground(appearance.background) }
+            FocusLauncherTheme(appearance) {
+                LauncherRoot(
+                    appearance = appearance,
+                    onAppearanceChange = {
+                        AppearanceStore.set(this, it)
+                        appearance = it
+                    },
+                )
             }
         }
     }
@@ -60,6 +77,20 @@ class MainActivity : ComponentActivity() {
         // returning to the home screen should feel like the OS surfacing again, not like
         // an app opening, even on OEM skins that don't fully honor the theme attribute.
         overridePendingTransition(0, 0)
+    }
+
+    /**
+     * Wallpaper mode lets the system wallpaper show through a transparent window; every other
+     * background is painted by the launcher on an opaque black window.
+     */
+    private fun applyWindowBackground(background: BackgroundChoice) {
+        if (background == BackgroundChoice.WALLPAPER) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+            window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+            window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+        }
     }
 
     private fun hideStatusBar() {
@@ -79,9 +110,27 @@ private sealed class Screen {
     ) : Screen()
 }
 
+/**
+ * Soft, springy screen changes: search rises from below and sinks back; settings scales
+ * gently in and out. Everything stays on black, so only shapes and text move.
+ */
+private fun screenTransition(from: Screen, to: Screen): ContentTransform {
+    val rise = spring<IntOffset>(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
+    val fade = spring<Float>(dampingRatio = 1f, stiffness = Spring.StiffnessMedium)
+    return when {
+        to is Screen.Search ->
+            fadeIn(fade) togetherWith fadeOut(fade)
+        from is Screen.Search ->
+            fadeIn(fade) togetherWith (slideOutVertically(rise) { it / 12 } + fadeOut(fade))
+        else ->
+            (scaleIn(fade, initialScale = 0.96f) + fadeIn(fade)) togetherWith
+                (scaleOut(fade, targetScale = 0.96f) + fadeOut(fade))
+    }
+}
+
 @OptIn(ExperimentalAnimationApi::class)
 @Composable
-private fun LauncherRoot() {
+private fun LauncherRoot(appearance: Appearance, onAppearanceChange: (Appearance) -> Unit) {
     val context = LocalContext.current
     // allApps is unfiltered (label overrides applied) so dial/gesture assignments keep
     // resolving even if the app gets hidden later; visibleApps/hiddenAppsList derive from it.
@@ -91,9 +140,7 @@ private fun LauncherRoot() {
     var hiddenKeys by remember { mutableStateOf(HiddenAppsStore.getHiddenKeys(context)) }
     val visibleApps = remember(allApps, hiddenKeys) { allApps.filter { it.key !in hiddenKeys } }
     val hiddenAppsList = remember(allApps, hiddenKeys) { allApps.filter { it.key in hiddenKeys } }
-    var radialGroups by remember {
-        mutableStateOf(RADIAL_GROUPS.associateWith { group -> RadialMenuStore.getSlotKeys(context, group) })
-    }
+    var dotKeys by remember { mutableStateOf(RadialMenuStore.getDotAppKeys(context)) }
     var dialVerticalOffsetDp by remember { mutableStateOf(RadialMenuStore.getVerticalOffsetDp(context)) }
     var gestureApps by remember {
         mutableStateOf(
@@ -125,8 +172,8 @@ private fun LauncherRoot() {
         hiddenKeys = HiddenAppsStore.getHiddenKeys(context)
     }
 
-    fun refreshRadialGroups() {
-        radialGroups = RADIAL_GROUPS.associateWith { group -> RadialMenuStore.getSlotKeys(context, group) }
+    fun refreshDotApps() {
+        dotKeys = RadialMenuStore.getDotAppKeys(context)
     }
 
     fun refreshGestureApps() {
@@ -136,8 +183,9 @@ private fun LauncherRoot() {
         )
     }
 
-    fun resolveGroupApps(group: Int): List<AppInfo> =
-        radialGroups[group].orEmpty().mapNotNull { key -> key?.let { AppRepository.findByKey(allApps, it) } }
+    /** Dot apps that still resolve, each with its index in the stored list. */
+    fun resolveDotApps(): List<IndexedValue<AppInfo>> =
+        dotKeys.withIndex().mapNotNull { (i, key) -> AppRepository.findByKey(allApps, key)?.let { IndexedValue(i, it) } }
 
     fun resolveGestureApp(gesture: SwipeGesture): AppInfo? =
         gestureApps[gesture]?.let { key -> AppRepository.findByKey(allApps, key) }
@@ -156,7 +204,7 @@ private fun LauncherRoot() {
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     refreshApps()
-                    refreshRadialGroups()
+                    refreshDotApps()
                     refreshGestureApps()
                     if (screen != Screen.Home) {
                         skipNextTransition.set(true)
@@ -185,7 +233,7 @@ private fun LauncherRoot() {
             if (skipNextTransition.getAndSet(false)) {
                 EnterTransition.None togetherWith ExitTransition.None
             } else {
-                fadeIn(tween(140)) togetherWith fadeOut(tween(140))
+                screenTransition(initialState, targetState)
             }
         },
         label = "screenTransition"
@@ -195,8 +243,7 @@ private fun LauncherRoot() {
                 // A launcher's home screen shouldn't be dismissible with back.
                 BackHandler(enabled = true) {}
                 HomeScreen(
-                    bottomDialApps = resolveGroupApps(RADIAL_GROUP_BOTTOM),
-                    upperDialApps = resolveGroupApps(RADIAL_GROUP_UPPER),
+                    dotApps = resolveDotApps().map { it.value },
                     onLaunch = { AppRepository.launchApp(context, it) },
                     onOpenSearch = { screen = Screen.Search(returnTo = Screen.Home) },
                     onOpenSettings = { screen = Screen.Settings },
@@ -214,21 +261,39 @@ private fun LauncherRoot() {
             }
             is Screen.Settings -> {
                 SettingsScreen(
-                    resolveSlot = { group, index ->
-                        radialGroups[group]?.getOrNull(index)?.let { key -> AppRepository.findByKey(allApps, key) }
-                    },
-                    onPickSlot = { group, index ->
+                    appearance = appearance,
+                    onAppearanceChange = onAppearanceChange,
+                    dotApps = resolveDotApps(),
+                    onAddDotApp = {
                         screen = Screen.Search(
                             onPicked = { app ->
-                                RadialMenuStore.setSlot(context, group, index, app.key)
-                                refreshRadialGroups()
+                                RadialMenuStore.addApp(context, app.key)
+                                refreshDotApps()
                             },
                             returnTo = Screen.Settings,
                         )
                     },
-                    onClearSlot = { group, index ->
-                        RadialMenuStore.setSlot(context, group, index, null)
-                        refreshRadialGroups()
+                    onReplaceDotApp = { index ->
+                        screen = Screen.Search(
+                            onPicked = { app ->
+                                RadialMenuStore.replaceAt(context, index, app.key)
+                                refreshDotApps()
+                            },
+                            returnTo = Screen.Settings,
+                        )
+                    },
+                    onRemoveDotApp = { index ->
+                        RadialMenuStore.removeAt(context, index)
+                        refreshDotApps()
+                    },
+                    onMoveDotAppUp = { index ->
+                        // Move above the previous app that still resolves (skipping uninstalled ones).
+                        val visible = resolveDotApps().map { it.index }
+                        val pos = visible.indexOf(index)
+                        if (pos > 0) {
+                            RadialMenuStore.move(context, index, visible[pos - 1])
+                            refreshDotApps()
+                        }
                     },
                     resolveGesture = { gesture -> resolveGestureApp(gesture) },
                     onPickGesture = { gesture ->
@@ -269,7 +334,6 @@ private fun LauncherRoot() {
                         HiddenAppsStore.setHidden(context, app.key, true)
                         refreshHidden()
                     },
-                    onCloseApp = { app -> AppRepository.closeApp(context, app) },
                 )
             }
         }

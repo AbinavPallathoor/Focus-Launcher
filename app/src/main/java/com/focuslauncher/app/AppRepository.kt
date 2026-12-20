@@ -2,7 +2,6 @@ package com.focuslauncher.app
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.ActivityManager
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
@@ -113,16 +112,6 @@ object AppRepository {
         } catch (e: ActivityNotFoundException) {
             // No uninstaller available (e.g. a system app); nothing to do.
         }
-    }
-
-    /**
-     * Best-effort "close app": kills the app's background process. Android doesn't let one
-     * app force-stop another's foreground activity, so this only reliably affects apps that
-     * are already backgrounded.
-     */
-    fun closeApp(context: Context, appInfo: AppInfo) {
-        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        activityManager.killBackgroundProcesses(appInfo.packageName)
     }
 
     /**
